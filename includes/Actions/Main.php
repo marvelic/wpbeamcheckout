@@ -17,11 +17,16 @@ defined( 'ABSPATH' ) || exit();
  */
 class Main {
     /**
+     * @var Reconcile
+     */
+    public Reconcile $reconcile;
+
+    /**
      * Actions constructor.
      */
     public function __construct() {
         new Order();
-        new Reconcile();
+        $this->reconcile = new Reconcile();
     }
 }
 

@@ -18,8 +18,10 @@ defined( 'ABSPATH' ) || exit();
 class Main {
 	/**
 	 * Ajax constructor.
+	 *
+	 * @param \Marvelic\BeamCheckout\Actions\Reconcile $reconcile Completes paid orders.
 	 */
-	public function __construct() {
-		new Order();
+	public function __construct( \Marvelic\BeamCheckout\Actions\Reconcile $reconcile ) {
+		new Order( $reconcile );
 	}
 }

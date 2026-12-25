@@ -22,8 +22,7 @@ class Main {
 	 * @var array
 	 */
 	private array $apis = array(
-		'order' => BeamCheckoutPurchaseApi::class, /*
-		'refund' => BeamCheckoutRefundPurchaseApi::class, */
+		'order' => BeamCheckoutPurchaseApi::class,
 	);
 
 	/**

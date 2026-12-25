@@ -6,7 +6,7 @@
  * This class asks the Beam API - an authenticated outbound request made with
  * the merchant's own credentials - whether an unpaid order has actually been
  * paid, and completes the order if (and only if) every check passes.
- * No inbound request is trusted here, so nothing in this class can be spoofed.
+ * The webhook handler completes orders through the same complete_if_paid().
  *
  * @package Marvelic\BeamCheckout
  */
@@ -65,9 +65,9 @@ class Reconcile
     const META_LAST_CHECK = '_beam_checkout_last_reconcile';
 
     /**
-     * Purchase state meaning "paid" (same value the webhook uses).
+     * Payment link status meaning "paid". REFUNDED and VOIDED links are deliberately not paid.
      */
-    const PAID_STATE = 'complete';
+    const PAID_STATUS = 'PAID';
 
     /**
      * Back-off when Beam answers 429 / 5xx or does not answer (Beam docs: exponential back-off with jitter).
@@ -94,7 +94,8 @@ class Reconcile
     }
 
     /**
-     * Don't cancel an unpaid order that Beam reports as paid.
+     * Don't cancel an unpaid order that Beam reports as paid, or that we could not check right now
+     * (WooCommerce asks again at its next run).
      *
      * @param bool     $cancel Whether WooCommerce is about to cancel.
      * @param WC_Order $order  Order.
@@ -107,11 +108,7 @@ class Reconcile
             return $cancel;
         }
 
-        if ($this->reconcile($order, 'before-auto-cancel')) {
-            return false;
-        }
-
-        return $cancel;
+        return false === $this->reconcile($order, 'before-auto-cancel');
     }
 
     /**
@@ -170,34 +167,34 @@ class Reconcile
                 'status'         => self::UNPAID_STATUSES,
                 'payment_method' => beamcheckout()->get_option('plugin_id'),
                 'date_created'   => '>' . (time() - self::MAX_ORDER_AGE),
-                'meta_query'     => array( // phpcs:ignore WordPress.DB.SlowDBQuery
-                    array(
-                        'key'     => BeamCheckoutEntity::ORDER_META_BEAM_CHECKOUT_PURCHASE_ID,
-                        'compare' => 'EXISTS',
-                    ),
-                ),
+                'meta_key'       => BeamCheckoutEntity::ORDER_META_BEAM_CHECKOUT_PURCHASE_ID, // phpcs:ignore WordPress.DB.SlowDBQuery
                 'orderby'        => 'date',
                 'order'          => 'DESC',
-                'limit'          => 100,
+                // ponytail: an order behind 500 newer unpaid ones is not seen; page through them if a store gets there.
+                'limit'          => 500,
                 'return'         => 'ids',
             )
         );
 
-        $processed = 0;
+        // Least recently checked first, so a burst of new unpaid orders cannot starve the older ones.
+        $due = array();
 
         foreach ($order_ids as $order_id) {
-            if ($processed >= self::BATCH_LIMIT || $this->in_backoff()) {
+            $order = wc_get_order($order_id);
+
+            if ($order && $this->is_due($order)) {
+                $due[$order_id] = (int) $order->get_meta(self::META_LAST_CHECK);
+            }
+        }
+
+        asort($due);
+
+        foreach (array_keys(array_slice($due, 0, self::BATCH_LIMIT, true)) as $order_id) {
+            if ($this->in_backoff()) {
                 break;
             }
 
-            $order = wc_get_order($order_id);
-
-            if (!$order || !$this->is_due($order)) {
-                continue;
-            }
-
-            $processed++;
-            $this->reconcile($order, 'scheduler');
+            $this->reconcile(wc_get_order($order_id), 'scheduler');
         }
     }
 
@@ -207,37 +204,45 @@ class Reconcile
      * @param WC_Order $order  Order.
      * @param string   $source Who triggered the check (for the order note/log).
      *
-     * @return bool True if the order is now paid because of this check.
+     * @return bool|null True: the order is paid. False: it is not. Null: could not find out, try again later.
      */
-    public function reconcile(WC_Order $order, string $source): bool
+    public function reconcile(WC_Order $order, string $source): ?bool
     {
-        if (!$this->is_beam_order($order) || !$order->has_status(self::UNPAID_STATUSES) || $this->in_backoff()) {
+        if (!$this->is_beam_order($order)) {
+            return false;
+        }
+
+        if ($order->get_date_paid()) {
+            return true;
+        }
+
+        $entity = BeamCheckoutEntity::by_order($order);
+
+        if (!$order->has_status(self::UNPAID_STATUSES) || !$entity->get_purchase_id()) {
             return false;
         }
 
         // Cheap lock: stops page refreshes / overlapping jobs from hammering the API.
         $lock = 'beam_reconcile_' . $order->get_id();
-        if (get_transient($lock)) {
-            return false;
+
+        if ($this->in_backoff() || get_transient($lock)) {
+            return null;
         }
+
         set_transient($lock, 1, 30);
-
-        $entity = BeamCheckoutEntity::by_order($order);
-
-        if (!$entity->get_purchase_id()) {
-            return false;
-        }
 
         $order->update_meta_data(self::META_LAST_CHECK, time());
         $order->save_meta_data();
 
         try {
-            $info = beamcheckout()->api('order')->fetch($entity);
+            $link = beamcheckout()->api('order')->fetch($entity);
         } catch (\Exception $e) {
             $code = (int) $e->getCode();
 
             // 0 = no response (timeout / DNS / TLS), 429 = rate limited, 5xx = Beam problem: slow down.
-            if (0 === $code || 429 === $code || $code >= 500) {
+            $temporary = 0 === $code || 429 === $code || $code >= 500;
+
+            if ($temporary) {
                 $this->register_failure();
             }
 
@@ -250,88 +255,135 @@ class Reconcile
                 )
             );
 
-            return false;
+            return $temporary ? null : false;
         }
 
         $this->reset_backoff();
 
-        if (!$this->is_valid_paid_purchase($info, $order, $entity)) {
-            return false;
-        }
-
-        // Re-read: the webhook may have completed the order while we were calling the API.
-        $fresh = wc_get_order($order->get_id());
-
-        if (!$fresh || !$fresh->has_status(self::UNPAID_STATUSES)) {
-            return false;
-        }
-
-        $was_cancelled = $fresh->has_status('cancelled');
-
-        if (!$fresh->payment_complete($entity->get_purchase_id())) {
-            return false;
-        }
-
-        BeamCheckoutEntity::by_order($fresh)->set_status(self::PAID_STATE);
-
-        $fresh->add_order_note(
-            sprintf(
-                /* translators: 1: trigger source */
-                __('Payment confirmed by checking Beam directly (%s).', 'woocommerce-gateway-beamcheckout'),
-                $source
-            )
-        );
-
-        if ($was_cancelled) {
-            $fresh->add_order_note(
-                __('This order had been cancelled before the payment was detected. Please check stock levels.', 'woocommerce-gateway-beamcheckout')
-            );
-        }
-
-        beamcheckout()->log(
-            array(
-                'order_id' => $fresh->get_id(),
-                'source'   => $source,
-                'result'   => 'completed via API reconcile',
-            )
-        );
-
-        return true;
+        return $this->complete_if_paid($order->get_id(), $link, $source);
     }
 
     /**
-     * Verify the API response really describes a paid purchase for this order.
+     * Complete the order if this payment link proves it was paid. The only place that marks an order as paid.
      *
-     * @param array              $info   Purchase returned by Beam.
-     * @param WC_Order           $order  Order.
-     * @param BeamCheckoutEntity $entity Entity.
+     * @param int    $order_id Order id.
+     * @param array  $link     Payment link, from the Beam API or from a webhook with a verified signature.
+     * @param string $source   Who triggered the check (for the order note/log).
+     *
+     * @return bool|null True: the order is paid. False: it is not. Null: busy, try again later.
+     */
+    public function complete_if_paid(int $order_id, array $link, string $source): ?bool
+    {
+        global $wpdb;
+
+        // The webhook, the returning customer and the scheduler can all get here at the same moment.
+        $lock = 'beam_' . md5(DB_NAME . $wpdb->prefix . $order_id);
+
+        if ('1' !== (string) $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 10)', $lock))) {
+            return null;
+        }
+
+        try {
+            $order = $this->read_fresh_order($order_id);
+
+            if (!$order) {
+                return false;
+            }
+
+            // An order is completed once. If the merchant cancelled or held it after the payment, that stands.
+            if ($order->get_date_paid() || $order->is_paid()) {
+                return true;
+            }
+
+            if (!$order->has_status(self::UNPAID_STATUSES) || !$this->is_valid_paid_link($link, $order)) {
+                return false;
+            }
+
+            $was_cancelled = $order->has_status('cancelled');
+
+            if (!$order->payment_complete($link['paymentLinkId'])) {
+                return null;
+            }
+
+            BeamCheckoutEntity::by_order($order)->set_status(self::PAID_STATUS);
+
+            $order->add_order_note(
+                sprintf(
+                    /* translators: 1: trigger source */
+                    __('Beam payment confirmed (%s).', 'woocommerce-gateway-beamcheckout'),
+                    $source
+                )
+            );
+
+            if ($was_cancelled) {
+                $order->add_order_note(
+                    __('This order had been cancelled before the payment was detected. Please check stock levels.', 'woocommerce-gateway-beamcheckout')
+                );
+            }
+
+            beamcheckout()->log(
+                array(
+                    'order_id' => $order_id,
+                    'source'   => $source,
+                    'result'   => 'completed',
+                )
+            );
+
+            return true;
+        } finally {
+            $wpdb->query($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lock));
+        }
+    }
+
+    /**
+     * Read the order from the database, not from this request's caches: another request may have
+     * completed it while we were waiting for Beam.
+     *
+     * @param int $order_id Order id.
+     *
+     * @return WC_Order|false
+     */
+    protected function read_fresh_order(int $order_id)
+    {
+        clean_post_cache($order_id);
+
+        $order_cache = 'Automattic\WooCommerce\Caches\OrderCache';
+
+        if (class_exists($order_cache)) {
+            wc_get_container()->get($order_cache)->remove($order_id);
+        }
+
+        // Only exists on the custom order tables data store; WC_Data_Store ignores the call elsewhere.
+        \WC_Data_Store::load('order')->clear_cached_data(array($order_id));
+
+        return wc_get_order($order_id);
+    }
+
+    /**
+     * Verify the payment link is paid and belongs to this order.
+     *
+     * @param array    $link  Payment link.
+     * @param WC_Order $order Order.
      *
      * @return bool
      */
-    protected function is_valid_paid_purchase(array $info, WC_Order $order, BeamCheckoutEntity $entity): bool
+    protected function is_valid_paid_link(array $link, WC_Order $order): bool
     {
-        $state = isset($info['state']) && is_string($info['state']) ? $info['state'] : '';
-
-        if (self::PAID_STATE !== $state) {
+        if (self::PAID_STATUS !== ($link['status'] ?? '')) {
             return false;
         }
 
-        $merchant_id  = (string) beamcheckout()->get_option('merchant_id');
-        $reference_id = (string) ($info['order']['merchantReferenceId'] ?? '');
-        $net_amount   = $info['order']['netAmount'] ?? null;
-        $currency     = (string) ($info['order']['currencyCode'] ?? '');
+        $entity = BeamCheckoutEntity::by_order($order);
 
         $checks = array(
-            'merchantId'          => hash_equals($merchant_id, (string) ($info['merchantId'] ?? '')),
-            'purchaseId'          => hash_equals((string) $entity->get_purchase_id(), (string) ($info['purchaseId'] ?? '')),
-            'merchantReferenceId' => hash_equals((string) $order->get_id(), $reference_id),
-            'amount'              => is_numeric($net_amount) && abs((float) $net_amount - (float) $order->get_total()) < 0.01,
-            'currency'            => '' !== $currency && 0 === strcasecmp($currency, $order->get_currency()),
+            'merchantId'    => (string) beamcheckout()->get_option('merchant_id') === ($link['merchantId'] ?? null),
+            'paymentLinkId' => (string) $entity->get_purchase_id() === ($link['paymentLinkId'] ?? null),
+            'referenceId'   => (string) $order->get_id() === ($link['order']['referenceId'] ?? null),
+            'netAmount'     => $entity->get_net_amount() === ($link['order']['netAmount'] ?? null),
+            'currency'      => $order->get_currency() === ($link['order']['currency'] ?? null),
         );
 
-        $failed = array_keys(array_filter($checks, static function ($ok) {
-            return !$ok;
-        }));
+        $failed = array_keys($checks, false, true);
 
         if ($failed) {
             beamcheckout()->log(

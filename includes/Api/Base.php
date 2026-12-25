@@ -24,12 +24,12 @@ abstract class Base
      *
      * @var string
      */
-    private string $api_url = 'https://partner-api.beamdata.co/';
+    private string $api_url = 'https://api.beamcheckout.com/api/v1/';
 
     /**
      * @var string
      */
-    private string $test_api_url = 'https://playground.api.beamcheckout.com/';
+    private string $test_api_url = 'https://playground.api.beamcheckout.com/api/v1/';
 
     /**
      * Is test API
@@ -94,11 +94,12 @@ abstract class Base
      * @param string $endpoint api endpoint.
      * @param string $method http method.
      * @param array $body request body.
+     * @param string $idempotency_key makes a repeated POST return the first result (Beam keeps it 12 hours).
      *
      * @return array
      * @throws Exception If request error.
      */
-    protected function request(string $endpoint, $method = 'GET', $body = array()): array
+    protected function request(string $endpoint, $method = 'GET', $body = array(), string $idempotency_key = ''): array
     {
 
         if(!$this->authorization = $this->authorization(beamcheckout()->get_option('merchant_id'), beamcheckout()->get_option('api_key'))){
@@ -118,7 +119,13 @@ abstract class Base
                 'Authorization' => $this->authorization,
                 'Content-Type' => 'application/json'
             ],
+            // WordPress gives up after 5 seconds by default, too short for a payment API.
+            'timeout' => 20,
         );
+
+        if ('' !== $idempotency_key) {
+            $params['headers']['x-beam-idempotency-key'] = $idempotency_key;
+        }
 
         // Log only what is needed to debug (endpoint, status, request id). Never credentials,
         // customer data or the order key that is part of the redirect URL.
@@ -173,13 +180,13 @@ abstract class Base
                 'endpoint' => $endpoint,
                 'status' => $status_code,
                 'request_id' => $request_id,
-                'purchaseId' => is_array($res_body) ? ($res_body['purchaseId'] ?? null) : null,
-                'state' => is_array($res_body) ? ($res_body['state'] ?? null) : null,
+                'paymentLinkId' => is_array($res_body) ? ($res_body['paymentLinkId'] ?? $res_body['id'] ?? null) : null,
+                'link_status' => is_array($res_body) ? ($res_body['status'] ?? null) : null,
             )
         );
 
 
-        if (!empty($res['body']) && is_null($res_body)) {
+        if (!is_array($res_body)) {
             beamcheckout()->log(
                 array(
                     'endpoint' => $endpoint,

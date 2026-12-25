@@ -9,13 +9,9 @@ class BeamCheckoutEntity
 {
 
     /**
-     *
+     * Beam payment link id. The key keeps its V0 name ("purchase id") so existing orders still match.
      */
     const ORDER_META_BEAM_CHECKOUT_PURCHASE_ID = '_beam_checkout_purchase_id';
-    /**
-     *
-     */
-    const ORDER_META_BEAM_CHECKOUT_IS_REFUND = '_is_beam_checkout_refund';
     /**
      *
      */
@@ -117,7 +113,7 @@ class BeamCheckoutEntity
      */
     public function set_payment_link(string $payment_link): int
     {
-        $this->order->update_meta_data(self::ORDER_META_BEAM_CHECKOUT_PAYMENT_LINK, esc_url($payment_link));
+        $this->order->update_meta_data(self::ORDER_META_BEAM_CHECKOUT_PAYMENT_LINK, esc_url_raw($payment_link));
 
         return  $this->order->save();
     }
@@ -134,106 +130,102 @@ class BeamCheckoutEntity
     }
 
     /**
-     * @param $type
+     * Order total in satang, the unit Beam API V1 uses for every amount.
+     *
      * @return int
      */
-    public function refund($type): int
+    public function get_net_amount(): int
     {
-        $this->order->update_meta_data(self::ORDER_META_BEAM_CHECKOUT_IS_REFUND, $type);
-        return $this->order->save();
+        return (int) round((float) $this->order->get_total() * 100);
     }
 
     /**
-     * @return array|mixed|string
-     */
-    public function is_refund()
-    {
-        return $this->order->get_meta(self::ORDER_META_BEAM_CHECKOUT_IS_REFUND);
-    }
-
-
-    /**
-     * @return array[]
-     */
-    public function get_beam_checkout_order(): array
-    {
-        $discount = round( floatval($this->order->get_total_discount()), 2);
-        $total = round(floatval($this->order->get_total()), 2);
-        $subtotal = round(floatval($this->order->get_subtotal()), 2);
-
-        $data = array(
-            'channel' => (string)beamcheckout()->get_option( 'channel'),
-            'order' => array(
-                'merchantReferenceId' => (string)$this->order->get_id(),
-                'netAmount' => $total,
-                'totalAmount' => $subtotal,
-                'totalDiscount' => $discount
-            ),
-            'redirectUrl' => $this->order->get_checkout_order_received_url()
-        );
-
-        $items = [];
-
-        foreach ($this->order->get_items() as $item) {
-            $product = $item->get_product();
-            $product_data = [
-                'name' => (string)strip_tags($item->get_name()),
-                'price' => floatval(($item->get_total()/$item->get_quantity())),
-            ];
-
-            $items[] = strip_tags($item->get_name()) . '(' . $item->get_quantity() . ')';
-
-            if ($product && $sku = $product->get_sku()) {
-                $product_data['sku'] = (string)$sku;
-            }
-
-            if (!$supported_payment_methods = beamcheckout()->get_option( 'supported_payment_methods')) {
-                $supported_payment_methods = array('creditCard', 'eWallet', 'internetBanking','qrThb');
-            }
-
-            $data['supportedPaymentMethods'] = $supported_payment_methods;
-
-            $data['order']['orderItems'][] = array(
-                'product' => $product_data,
-                'quantity' => $item->get_quantity()
-            );
-
-        }
-
-        foreach ( $this->order->get_shipping_methods() as $shipping_method ) {
-            if($shipping_method->get_total() > 0){
-
-                $data['order']['orderItems'][] = array(
-                    'product' => array(
-                        'name' => (string)strip_tags($shipping_method->get_name()),
-                        'price' => floatval($shipping_method->get_total()),
-                    ),
-                    'quantity' => 1
-                );
-
-                $items[] = $shipping_method->get_name();
-            }
-        }
-
-        $data['order']['description'] = strip_tags(substr(join(', ', $items), 0, 490));
-
-        return $data;
-    }
-
-
-    /**
-     * @param string $type
-     * @param $total
+     * Request body for POST /api/v1/payment-links.
+     *
      * @return array
      */
-    public function get_beam_checkout_order_refund(string $type, float $total): array
+    public function get_payment_link_request(): array
     {
+        $order_items = array();
+        $names = array();
 
-        return array(
-            'amount' => floatval($total),
-            'option' => $type
+        foreach ($this->order->get_items(array('line_item', 'shipping', 'fee')) as $item) {
+            $total = (float) $item->get_total();
+            $quantity = max(1, (int) $item->get_quantity());
+            $name = wp_strip_all_tags($item->get_name());
+
+            // Free shipping and free items are only noise on the payment page.
+            if ($total <= 0) {
+                continue;
+            }
+
+            $order_item = array(
+                'itemName' => mb_substr($name, 0, 255),
+                'price' => (int) round($total / $quantity * 100),
+                'quantity' => $quantity,
+            );
+
+            $product = $item->is_type('line_item') ? $item->get_product() : null;
+
+            if ($product && $sku = $product->get_sku()) {
+                $order_item['sku'] = mb_substr((string) $sku, 0, 255);
+            }
+
+            $order_items[] = $order_item;
+            $names[] = $item->is_type('line_item') ? $name . '(' . $quantity . ')' : $name;
+        }
+
+        $request = array(
+            'order' => array(
+                'currency' => $this->order->get_currency(),
+                'netAmount' => $this->get_net_amount(),
+                'referenceId' => (string) $this->order->get_id(),
+                'description' => mb_substr(implode(', ', $names), 0, 490),
+                'internalNote' => mb_substr((string) beamcheckout()->get_option('channel'), 0, 490),
+            ),
+            'linkSettings' => $this->get_link_settings(),
+            'redirectUrl' => $this->order->get_checkout_order_received_url(),
+            // WooCommerce already asked for these. Beam's default for the phone number is true.
+            'collectPhoneNumber' => false,
+            'collectDeliveryAddress' => false,
         );
+
+        if ($order_items) {
+            $request['order']['orderItems'] = $order_items;
+        }
+
+        return $request;
     }
 
+    /**
+     * Turn the "Supported Payment Methods" setting (V0 names, kept so saved settings still work) into V1
+     * linkSettings. Beam turns off every group that is not listed.
+     *
+     * @return array
+     */
+    protected function get_link_settings(): array
+    {
+        $on = array('isEnabled' => true);
 
+        $groups = array(
+            'creditCard' => array('card' => $on),
+            'eWallet' => array('eWallets' => $on),
+            'internetBanking' => array('mobileBanking' => $on),
+            'installmentsCc' => array(
+                'cardInstallments' => array(
+                    'isEnabled' => true,
+                    'installments3m' => $on,
+                    'installments4m' => $on,
+                    'installments6m' => $on,
+                    'installments10m' => $on,
+                ),
+            ),
+            'bnpl' => array('buyNowPayLater' => $on),
+            'qrThb' => array('qrPromptPay' => $on),
+        );
+
+        $methods = beamcheckout()->get_option('supported_payment_methods') ?: array('creditCard', 'eWallet', 'internetBanking', 'qrThb');
+
+        return array_merge(array(), ...array_values(array_intersect_key($groups, array_flip((array) $methods))));
+    }
 }

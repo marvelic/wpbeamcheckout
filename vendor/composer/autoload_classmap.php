@@ -19,7 +19,6 @@ return array(
     'Marvelic\\BeamCheckout\\Ajax\\Order' => $baseDir . '/includes/Ajax/Order.php',
     'Marvelic\\BeamCheckout\\Api\\Base' => $baseDir . '/includes/Api/Base.php',
     'Marvelic\\BeamCheckout\\Api\\BeamCheckoutPurchaseApi' => $baseDir . '/includes/Api/BeamCheckoutPurchaseApi.php',
-    'Marvelic\\BeamCheckout\\Api\\BeamCheckoutRefundPurchaseApi' => $baseDir . '/includes/Api/BeamCheckoutRefundPurchaseApi.php',
     'Marvelic\\BeamCheckout\\Api\\Main' => $baseDir . '/includes/Api/Main.php',
     'Marvelic\\BeamCheckout\\Entities\\BeamCheckoutEntity' => $baseDir . '/includes/Entities/BeamCheckoutEntity.php',
     'Marvelic\\BeamCheckout\\Frontend\\Checkout' => $baseDir . '/includes/Frontend/Checkout.php',

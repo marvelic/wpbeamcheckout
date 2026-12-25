@@ -12,7 +12,7 @@
  * WC tested up to: 8.0
  * Requires at least: 5.7
  * Requires PHP: 7.4
- * Version: 1.9.1
+ * Version: 2.0.0
  *
  * @package Marvelic\BeamCheckout
  */
@@ -48,7 +48,7 @@ class Main
 	 *
 	 * @var string
 	 */
-	private string $version = '1.9.1';
+	private string $version = '2.0.0';
 
 	/**
 	 * Plugin url
@@ -161,8 +161,8 @@ class Main
 
 		
 		$this->admin = new Admin\Main();
-		new Ajax\Main();
-		new Actions\Main();
+		$actions = new Actions\Main();
+		new Ajax\Main($actions->reconcile);
 
 		require_once plugin_dir_path(__FILE__) . 'includes/Blocks/Blocks.php';
 	}
@@ -252,8 +252,6 @@ class Main
 				'channel'   => $gateway->get_option('channel'),
 				'supported_payment_methods'   => $gateway->get_option('supported_payment_methods'),
 				'icon_location'   => $gateway->get_option('icon_location'),
-				'is_cancel_order'   => $gateway->get_option('is_cancel_order') === 'yes',
-				'is_refund_order'   => $gateway->get_option('is_refund_order') === 'yes',
 				'logging'    => $is_test || $gateway->get_option('logging') === 'yes',
 			);
 		}

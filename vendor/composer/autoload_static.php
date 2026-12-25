@@ -34,7 +34,6 @@ class ComposerStaticInit99c4270496913beb1d0563d9af4de55a
         'Marvelic\\BeamCheckout\\Ajax\\Order' => __DIR__ . '/../..' . '/includes/Ajax/Order.php',
         'Marvelic\\BeamCheckout\\Api\\Base' => __DIR__ . '/../..' . '/includes/Api/Base.php',
         'Marvelic\\BeamCheckout\\Api\\BeamCheckoutPurchaseApi' => __DIR__ . '/../..' . '/includes/Api/BeamCheckoutPurchaseApi.php',
-        'Marvelic\\BeamCheckout\\Api\\BeamCheckoutRefundPurchaseApi' => __DIR__ . '/../..' . '/includes/Api/BeamCheckoutRefundPurchaseApi.php',
         'Marvelic\\BeamCheckout\\Api\\Main' => __DIR__ . '/../..' . '/includes/Api/Main.php',
         'Marvelic\\BeamCheckout\\Entities\\BeamCheckoutEntity' => __DIR__ . '/../..' . '/includes/Entities/BeamCheckoutEntity.php',
         'Marvelic\\BeamCheckout\\Frontend\\Checkout' => __DIR__ . '/../..' . '/includes/Frontend/Checkout.php',

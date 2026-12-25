@@ -1,6 +1,6 @@
 <?php
 /**
- * Api class
+ * Payment link API class
  *
  * @package Marvelic\BeamCheckout
  */
@@ -13,7 +13,9 @@ use Marvelic\BeamCheckout\Entities\BeamCheckoutEntity;
 defined('ABSPATH') || exit();
 
 /**
- * Base API class
+ * Beam API V1 payment links (the successor of the V0 "purchase").
+ *
+ * @see https://docs.beamcheckout.com/payment-links/payment-links-api
  *
  * @package Marvelic\BeamCheckout
  * @since   1.0.0
@@ -22,27 +24,38 @@ class BeamCheckoutPurchaseApi extends Base
 {
 
     /**
+     * Create a payment link for the order and remember its id.
+     *
      * @param BeamCheckoutEntity $order
-     * @return string
+     * @return string Payment link URL.
      * @throws Exception
      */
     public function create(BeamCheckoutEntity $order): string
     {
+        $body = $order->get_payment_link_request();
 
-        $response = $this->request('purchases/' . beamcheckout()->get_option('merchant_id'), 'POST', $order->get_beam_checkout_order());
+        // Same order + same content = same key, so pressing "Place order" again after a timeout returns
+        // the link Beam already made instead of a second payable one. The previous link id is part of the
+        // key because a replaced (disabled/expired) link must not be handed back.
+        $idempotency_key = hash(
+            'sha256',
+            $order->order()->get_order_key() . '|' . $order->get_purchase_id() . '|' . wp_json_encode($body)
+        );
 
-        if (!isset($response['paymentLink']) && !isset($response['purchaseId'])) {
-            throw new Exception(__('Not paymentLink Or purchaseId', 'woocommerce-gateway-beamcheckout'));
+        $response = $this->request('payment-links', 'POST', $body, $idempotency_key);
+
+        if (empty($response['id']) || empty($response['url'])) {
+            throw new Exception(__('Beam did not return a payment link', 'woocommerce-gateway-beamcheckout'));
         }
 
-        $order->set_purchase_id(sanitize_text_field(wp_slash($response['purchaseId'])));
-        return esc_url($response['paymentLink']);
+        $order->set_purchase_id($response['id']);
+        $order->set_payment_link($response['url']);
 
+        return esc_url_raw($response['url']);
     }
 
-
     /**
-     * Read the purchase from Beam and let API errors bubble up.
+     * Read the payment link of the order.
      *
      * The exception code is the HTTP status (0 when there was no response), so the
      * caller can back off on 429 / 5xx / timeouts as Beam's docs require.
@@ -53,43 +66,21 @@ class BeamCheckoutPurchaseApi extends Base
      */
     public function fetch(BeamCheckoutEntity $order): array
     {
-        if (!$purchase_id = $order->get_purchase_id()) {
-            throw new Exception('No purchase id', 404);
+        if (!$payment_link_id = $order->get_purchase_id()) {
+            throw new Exception('No payment link id', 404);
         }
 
-        $merchant_id = beamcheckout()->get_option('merchant_id');
-
-        return $this->request("purchases/{$merchant_id}/{$purchase_id}");
+        return $this->request('payment-links/' . rawurlencode($payment_link_id));
     }
 
     /**
+     * Disable the payment link of the order so it can no longer be paid.
+     *
      * @param BeamCheckoutEntity $order
-     * @return array|false
      * @throws Exception
      */
-    public function get_info(BeamCheckoutEntity $order)
+    public function disable(BeamCheckoutEntity $order)
     {
-
-        if(!$purchase_id = $order->get_purchase_id()){
-            return false;
-        }
-
-        $merchant_id = beamcheckout()->get_option('merchant_id');
-
-        try {
-            $response = $this->request("purchases/{$merchant_id}/{$purchase_id}");
-        } catch (Exception $e) {
-            beamcheckout()->log(
-                array(
-                    'error' => $e->getMessage(),
-                )
-            );
-
-            return false;
-        }
-
-        return $response;
-
+        $this->request('payment-links/' . rawurlencode($order->get_purchase_id()) . '/disable', 'PATCH');
     }
-
 }

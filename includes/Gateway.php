@@ -37,7 +37,6 @@ class Gateway extends WC_Payment_Gateway
         $this->method_title = __('Beam Checkout', 'woocommerce-gateway-beamcheckout');
         $this->method_description = __('Beam Checkout', 'woocommerce-gateway-beamcheckout');
         $this->has_fields = true;
-     //   $this->supports = array('products', 'refunds');
         $this->supports = array('products');
         $this->icon = beamcheckout()->get_option('assets_url') . 'images/beamLogo.png';
 
@@ -74,8 +73,6 @@ class Gateway extends WC_Payment_Gateway
         // add_action('woocommerce_blocks_loaded', array($this, 'register_block'));
 
         add_action('wp_enqueue_scripts', array($this, 'enqueue_assets'));
-
-        add_action('woocommerce_order_status_cancelled', array($this, 'cancel_order'), 10, 1);
 
         // Override checkout
         // add_action('admin_init', array($this, 'update_checkout_content'));
@@ -256,23 +253,6 @@ class Gateway extends WC_Payment_Gateway
                 ),
                 'default' => 'after_title',
             ),
-            /*
-            'is_cancel_order' => array(
-                'title' => __('Allow order cancellation', 'woocommerce-gateway-beamcheckout'),
-                'type' => 'checkbox',
-                'description' => __('Allows you to cancel an order and cancel a payment', 'woocommerce-gateway-beamcheckout'),
-                'default' => 'no',
-                'desc_tip' => true,
-            ),
-
-            'is_refund_order' => array(
-                'title' => __('Refund of funds', 'woocommerce-gateway-beamcheckout'),
-                'type' => 'checkbox',
-                'description' => __('Allows you to make a refund', 'woocommerce-gateway-beamcheckout'),
-                'default' => 'no',
-                'desc_tip' => true,
-            ),
-*/
             'webhook_url' => array(
                 'title' => __('Webhook Url', 'woocommerce-gateway-beamcheckout'),
                 'type' => 'webhook_url',
@@ -280,7 +260,7 @@ class Gateway extends WC_Payment_Gateway
                     'webhook',
                     false
                 ),
-                'description' => '',
+                'description' => __('Add this URL in Beam Lighthouse (Developers > Webhooks) with the event payment_link.paid. A webhook that still sends purchase.succeeded (V0) keeps working until Beam closes V0 on 1 July 2027.', 'woocommerce-gateway-beamcheckout'),
             ),
 
             'logging' => array(
@@ -386,25 +366,7 @@ class Gateway extends WC_Payment_Gateway
     public function process_payment($order_id): array
     {
         try {
-
-            $beam_checkout_entity = BeamCheckoutEntity::by_order($order_id);
-            $redirect_url = false;
-
-            if ($payment_link = $beam_checkout_entity->get_payment_link()) {
-                $info = beamcheckout()
-                    ->api('order')
-                    ->get_info($beam_checkout_entity);
-
-                if ($info) {
-                    $redirect_url = $payment_link;
-                }
-            }
-
-            if (!$redirect_url) {
-                $redirect_url = beamcheckout()
-                    ->api('order')
-                    ->create($beam_checkout_entity);
-            }
+            $redirect_url = $this->get_payment_url(BeamCheckoutEntity::by_order($order_id));
         } catch (Exception $e) {
             beamcheckout()->log(
                 array(
@@ -416,8 +378,6 @@ class Gateway extends WC_Payment_Gateway
                 beamcheckout()->get_option('is_test') ? $e->getMessage() : __('Request error. Try again or contact us', 'woocommerce-gateway-beamcheckout')
             );
         }
-
-        $beam_checkout_entity->set_payment_link($redirect_url);
 
         if (is_wc_endpoint_url('order-pay')) {
             wp_redirect($redirect_url);
@@ -431,85 +391,50 @@ class Gateway extends WC_Payment_Gateway
     }
 
     /**
-     * Change default payment fields
-     */
-    public function payment_fields()
-    {
-        parent::payment_fields();
-    }
-
-    /**
-     * Cancel order
+     * Where to send the customer: the order's existing payment link while it can still be paid for the
+     * right amount, otherwise a new one.
      *
-     * @param mixed $order_id order id to cancel order.
+     * @param BeamCheckoutEntity $entity Order entity.
      *
-     * @throws Exception If cancellation error.
+     * @return string
+     * @throws Exception If Beam cannot be reached. Creating a second link then could charge the customer twice.
      */
-    public function cancel_order($order_id)
+    protected function get_payment_url(BeamCheckoutEntity $entity): string
     {
-        if (!$this->paid_for_order($order_id)) {
-            return;
-        }
+        $api = beamcheckout()->api('order');
 
-        if (!$this->get_option('is_cancel_order')) {
-            return;
+        if (!$entity->get_purchase_id()) {
+            return $api->create($entity);
         }
-
-        $order_entity = BeamCheckoutEntity::by_order($order_id);
 
         try {
-            beamcheckout()->api('refund')
-                ->cancel($order_entity);
-
-            $order_entity->order()->add_order_note(
-                __('Payment cancelled', 'woocommerce-gateway-beamcheckout'),
-            );
+            $link = $api->fetch($entity);
         } catch (Exception $e) {
-            beamcheckout()->log($e->getMessage());
+            // The link belongs to the other mode (test/live) or another merchant account.
+            if (404 === $e->getCode()) {
+                return $api->create($entity);
+            }
 
-            throw new Exception($e->getMessage(), $e->getCode());
-        }
-    }
-
-    /**
-     * Process refund.
-     *
-     * If the gateway declares 'refunds' support, this will allow it to refund.
-     * a passed in amount.
-     *
-     * @param mixed $order_id Order ID.
-     * @param float|null $amount Refund amount.
-     * @param string $reason Refund reason.
-     *
-     * @return bool True or false based on success, or a WP_Error object.
-     * @throws Exception If refund error.
-     */
-    public function process_refund($order_id, $amount = null, $reason = ''): bool
-    {
-        if (!$this->paid_for_order($order_id)) {
-            return false;
+            throw $e;
         }
 
-        if (!$this->get_option('is_refund_order')) {
-            return false;
+        $status = $link['status'] ?? '';
+
+        if ('PAID' === $status) {
+            // Paid already, but neither the webhook nor the customer's return has told us. That page checks the payment.
+            return $entity->order()->get_checkout_order_received_url();
         }
 
-        $order_entity = BeamCheckoutEntity::by_order($order_id);
+        if ('ACTIVE' === $status) {
+            if ($entity->get_net_amount() === ($link['order']['netAmount'] ?? null) && !empty($link['url'])) {
+                return esc_url_raw($link['url']);
+            }
 
-        try {
-            beamcheckout()->api('refund')
-                ->refund($order_entity);
-
-            $order_entity->order()->add_order_note(
-                __('Payment cancelled', 'woocommerce-gateway-beamcheckout'),
-            );
-        } catch (Exception $e) {
-            beamcheckout()->log($e->getMessage());
-
-            throw new Exception($e->getMessage(), $e->getCode());
+            // The order total changed: the old link must not stay payable for the old amount.
+            $api->disable($entity);
         }
 
-        return true;
+        return $api->create($entity);
     }
 
     /**

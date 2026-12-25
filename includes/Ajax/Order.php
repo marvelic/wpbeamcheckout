@@ -7,8 +7,8 @@
 
 namespace Marvelic\BeamCheckout\Ajax;
 
+use Marvelic\BeamCheckout\Actions\Reconcile;
 use Marvelic\BeamCheckout\Entities\BeamCheckoutEntity;
-use WC_Order;
 
 defined('ABSPATH') || exit();
 
@@ -37,190 +37,125 @@ class Order extends Base
     );
 
     /**
-     * @var string
+     * @var Reconcile
      */
-    protected string $state;
+    protected Reconcile $reconcile;
 
     /**
-     * @var string
+     * @param Reconcile $reconcile Completes the order when the payment checks out.
      */
-    protected string $transaction_id;
-
-    /**
-     * Success url handler
-     */
-    public function webhook()
+    public function __construct(Reconcile $reconcile)
     {
-        $order = $this->get_order_from_get_request();
+        $this->reconcile = $reconcile;
 
-        // Already paid (e.g. confirmed by the API check or a webhook retry): acknowledge so Beam stops retrying.
-        if ($this->state === 'complete' && $order->order()->is_paid()) {
-            wp_send_json_success(
-                array(
-                    'success' => true,
-                    'message' => __('payment already complete', 'woocommerce-gateway-beamcheckout'),
-                )
-            );
-        }
-
-        // Only "complete" is a payment result for this event. Acknowledge anything else with 2xx
-        // so Beam does not retry something we will never act on.
-        if ($this->state !== 'complete') {
-            beamcheckout()->log(array('event' => 'webhook ignored', 'state' => $this->state));
-            wp_send_json_success(
-                array(
-                    'success' => true,
-                    'message' => __('ignored', 'woocommerce-gateway-beamcheckout'),
-                )
-            );
-        }
-
-        if ($this->state === 'complete' && $order->order()->payment_complete($this->transaction_id)) {
-
-            $order->order()->add_order_note(__('Payment complete', 'woocommerce'));
-
-            $order->set_status($this->state);
-
-            wp_send_json_success(
-                array(
-                    'success' => true,
-                    'message' => __('payment complete', 'woocommerce-gateway-beamcheckout'),
-                )
-            );
-
-        } else {
-            beamcheckout()->log('Error');
-            wp_send_json_error(
-                array(
-                    'success' => false,
-                    'message' => __('Error', 'woocommerce-gateway-beamcheckout'),
-                ),
-            );
-        }
+        parent::__construct();
     }
 
     /**
-     * Validate $_GET data and return  order data based on $_GET data
+     * Webhook endpoint.
      *
-     * @return false|BeamCheckoutEntity|WC_Order
+     * V1 `payment_link.paid` carries the payment link itself, so it can complete the order directly.
+     * V0 `purchase.succeeded` (stores that have not switched their webhook in Lighthouse yet) only
+     * tells us to go and look the payment link up.
      */
-    public function get_order_from_get_request()
+    public function webhook()
     {
-        $data = file_get_contents('php://input');
+        $body  = (string) file_get_contents('php://input');
+        $event = $this->header('X_BEAM_EVENT');
 
         // Log only what is needed to diagnose delivery problems. Never the body (customer data / PII,
         // see Beam go-live checklist), the full $_SERVER or the signature itself.
         beamcheckout()->log(
             array(
                 'event'           => 'webhook received',
-                'remote_addr'     => sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'] ?? '')),
-                'forwarded_for'   => sanitize_text_field(wp_unslash($_SERVER['HTTP_X_FORWARDED_FOR'] ?? '')),
-                'user_agent'      => sanitize_text_field(wp_unslash($_SERVER['HTTP_USER_AGENT'] ?? '')),
-                'method'          => sanitize_text_field(wp_unslash($_SERVER['REQUEST_METHOD'] ?? '')),
-                'beam_event'      => sanitize_text_field(wp_unslash($_SERVER['HTTP_X_BEAM_EVENT'] ?? '')),
-                'notification_id' => sanitize_text_field(wp_unslash($_SERVER['HTTP_X_BEAM_WEBHOOK_NOTIFICATION_ID'] ?? '')),
-                'has_signature'   => isset($_SERVER['HTTP_X_HUB_SIGNATURE']),
-                'body_bytes'      => strlen($data),
+                'remote_addr'     => $this->header('REMOTE_ADDR', ''),
+                'forwarded_for'   => $this->header('X_FORWARDED_FOR'),
+                'user_agent'      => $this->header('USER_AGENT'),
+                'method'          => $this->header('REQUEST_METHOD', ''),
+                'beam_event'      => $event,
+                'notification_id' => $this->header('X_BEAM_WEBHOOK_NOTIFICATION_ID'),
+                'body_bytes'      => strlen($body),
             )
         );
 
-        if(!$this->validate_request($data)){
-            beamcheckout()->log('X_HUB_SIGNATURE is invalid');
-            wp_send_json_error(
-                array(
-                    'success' => false,
-                    'message' => __('X_HUB_SIGNATURE is invalid', 'woocommerce-gateway-beamcheckout'),
-                ),
-                401
-            );
+        $version = $this->verify_signature($body);
+
+        if (!$version) {
+            $this->respond(401, 'signature is invalid');
         }
 
-        $data = json_decode($data, true);
+        $data = json_decode($body, true);
 
-        if (!is_array($data)) {
-            beamcheckout()->log('Wrong data');
-            wp_send_json_error(
-                array(
-                    'success' => false,
-                    'message' => __('Wrong data', 'woocommerce-gateway-beamcheckout'),
-                )
-            );
+        if (!is_array($data) || ($data['merchantId'] ?? null) !== beamcheckout()->get_option('merchant_id')) {
+            $this->respond(400, 'data is invalid');
         }
 
-        if (!isset($data['merchantId'])) {
-            beamcheckout()->log('merchantId not set');
-            wp_send_json_error(
-                array(
-                    'success' => false,
-                    'message' => __('merchantId not set', 'woocommerce-gateway-beamcheckout'),
-                )
-            );
+        // Acknowledge events we never act on (charge.*, refund.*, ...) so Beam does not retry them.
+        // ponytail: V0 branch, delete it with verify_signature()'s after Beam closes V0 on 1 July 2027.
+        if ('v1' === $version ? 'payment_link.paid' !== $event : 'complete' !== ($data['state'] ?? '')) {
+            $this->respond(200, 'ignored');
         }
 
-        $merchant_id = sanitize_text_field(wp_unslash($data['merchantId'] ?? ''));
-        $purchase_id = sanitize_text_field(wp_unslash($data['purchaseId'] ?? ''));
-        $this->state = sanitize_text_field(wp_unslash($data['state'] ?? ''));
+        $link_id = $data['v1' === $version ? 'paymentLinkId' : 'purchaseId'] ?? '';
+        $entity  = is_string($link_id) && '' !== $link_id ? BeamCheckoutEntity::get_order_by_purchase_id($link_id) : false;
 
-        if ($merchant_id !== beamcheckout()->get_option('merchant_id') || $purchase_id === '' || $this->state === '') {
-            beamcheckout()->log('Data is invalid');
-            wp_send_json_error(
-                array(
-                    'success' => false,
-                    'message' => __('Data is invalid', 'woocommerce-gateway-beamcheckout'),
-                )
-            );
+        if (!$entity || $entity->order()->get_payment_method() !== beamcheckout()->get_option('plugin_id')) {
+            // Not 2xx: Beam retries, which helps if the order is not saved yet.
+            $this->respond(404, 'order not found');
         }
 
-        beamcheckout()->log(
-            array(
-                'event'      => 'webhook accepted',
-                'purchaseId' => $purchase_id,
-                'state'      => $this->state,
-            )
-        );
+        $paid = 'v1' === $version
+            ? $this->reconcile->complete_if_paid($entity->order()->get_id(), $data, 'webhook')
+            : $this->reconcile->reconcile($entity->order(), 'webhook V0');
 
-        $order = BeamCheckoutEntity::get_order_by_purchase_id($purchase_id);
-
-        if (!$order ||
-            $order->order()->get_payment_method() !== beamcheckout()->get_option('plugin_id')
-        ) {
-            beamcheckout()->log('Wrong order');
-            // 404 (not 2xx): Beam retries non-2xx up to 10 times, which helps if the order is not saved yet.
-            wp_send_json_error(
-                array(
-                    'success' => false,
-                    'message' => __('Wrong order', 'woocommerce-gateway-beamcheckout'),
-                ),
-                404
-            );
+        if (null === $paid) {
+            $this->respond(503, 'try again later');
         }
 
-        $this->transaction_id = $purchase_id;
-
-        return $order;
+        $this->respond(200, $paid ? 'payment complete' : 'payment does not match the order');
     }
 
     /**
-     * @param $data
-     * @return bool
+     * Which Beam API version signed this body.
+     *
+     * @param string $body Raw request body.
+     * @return string 'v1', 'v0', or '' when no signature is valid.
      */
-    protected function validate_request($data): bool
+    protected function verify_signature(string $body): string
     {
-        if (!isset($_SERVER['HTTP_X_HUB_SIGNATURE'])) {
-            return false;
-        }
-
-        $signature = sanitize_text_field(wp_unslash($_SERVER['HTTP_X_HUB_SIGNATURE']));
-
         $key = base64_decode((string) beamcheckout()->get_option('private_key'));
 
         // Without a configured HMAC key anyone could compute a valid signature.
         if (!is_string($key) || '' === $key) {
-            return false;
+            return '';
         }
 
-        return hash_equals(hash_hmac('sha256', $data, $key), $signature);
+        if (hash_equals(base64_encode(hash_hmac('sha256', $body, $key, true)), $this->header('X_BEAM_SIGNATURE'))) {
+            return 'v1';
+        }
+
+        return hash_equals(hash_hmac('sha256', $body, $key), $this->header('X_HUB_SIGNATURE')) ? 'v0' : '';
     }
 
+    /**
+     * @param string $name   Name in $_SERVER without the prefix.
+     * @param string $prefix HTTP_ for request headers.
+     * @return string
+     */
+    protected function header(string $name, string $prefix = 'HTTP_'): string
+    {
+        return sanitize_text_field(wp_unslash($_SERVER[$prefix . $name] ?? ''));
+    }
 
+    /**
+     * Log the outcome, answer Beam and stop.
+     *
+     * @param int    $status  HTTP status. Beam retries anything that is not 2xx.
+     * @param string $message Message.
+     */
+    protected function respond(int $status, string $message)
+    {
+        beamcheckout()->log(array('event' => 'webhook answered', 'status' => $status, 'message' => $message));
+        wp_send_json(array('success' => $status < 300, 'message' => $message), $status);
+    }
 }
